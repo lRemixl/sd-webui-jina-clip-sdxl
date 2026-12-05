@@ -4,6 +4,8 @@ import math
 import os
 import re
 from contextlib import ExitStack
+from collections import OrderedDict
+from types import SimpleNamespace
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,10 +13,17 @@ import torch
 from safetensors.torch import load_file
 
 from backend import memory_management
-from modules import prompt_parser
 from modules.shared import opts
 
-from .adapter import JinaToSDXLAdapterV3, build_adapter, convert_state_dict_for_explicit_attention
+from .conditioning_core import (
+    JinaSDXLTextEncode, JinaSDXLHybridClipTextEncode,
+    JinaSDXLArtistLibraryTextEncode, JinaSDXLArtistLibraryAutoExtendTextEncode,
+)
+from .artist_conditioning import SDXLArtistConditioningLibrary
+from .forge_clip import from_engine, from_sdxl_checkpoint
+from .paths import metadata_name
+from . import runtime_audit
+from .adapter import JinaToSDXLAdapterV3, build_adapter
 from .compat import (
     ensure_flash_attn_bypass,
     ensure_legacy_clip_symbols,
@@ -26,6 +35,7 @@ from .compat import (
 )
 
 logger = logging.getLogger("JinaCLIP-SDXL")
+ENCODER_REVISION = 5
 
 
 def dtype_from_name(name, device=None):
@@ -87,7 +97,7 @@ def _restore_sequence(state, attention_mask, label):
 class JinaStates:
     selected_layers = JinaToSDXLAdapterV3.required_hidden_state_layers
 
-    def __init__(self, model_id, device, dtype, max_length=512, local_files_only=False):
+    def __init__(self, model_id, device, dtype, max_length=1024, local_files_only=False):
         from transformers import AutoModel, AutoTokenizer
 
         self.model_id = model_id
@@ -222,6 +232,79 @@ class JinaStates:
             self.selected_state_cache = [None] * len(self.selected_layers)
 
 
+    def _reset_state_cache(self):
+        self.hidden_states_cache = None
+        self.selected_state_cache = [None] * len(self.selected_layers)
+
+    def _collect_state_cache(self, attention_mask, pooled):
+        if self.hidden_states_cache is None or any(s is None for s in self.selected_state_cache):
+            raise RuntimeError("Jina hooks did not capture h8, h16, h24, and the final text state.")
+        final = _restore_sequence(self.hidden_states_cache, attention_mask, "Jina final text state")
+        selected = torch.stack([_restore_sequence(s, attention_mask, f"Jina h{layer}")
+                                for layer, s in zip(self.selected_layers, self.selected_state_cache)], dim=1)
+        selected = torch.cat([selected[:, :-1], final.unsqueeze(1)], dim=1)
+        return final, selected, pooled
+
+    def encode(self, input_ids, attention_mask):
+        return self.run(input_ids, attention_mask)
+
+    def make_position_ids(self, input_ids):
+        """Reproduce Jina XLM-R's positions before counterfactual masking."""
+        text_encoder = getattr(self.model, "text_model", None)
+        transformer = getattr(text_encoder, "transformer", None)
+        embeddings = getattr(transformer, "embeddings", None)
+        word_embeddings = getattr(embeddings, "word_embeddings", None)
+        padding_idx = getattr(word_embeddings, "padding_idx", None)
+        if padding_idx is None:
+            padding_idx = getattr(self.tokenizer, "pad_token_id", None)
+        if padding_idx is None:
+            raise RuntimeError("Cannot preserve Jina positions because its padding token is unknown.")
+        non_padding = input_ids.ne(int(padding_idx)).to(dtype=torch.long)
+        positions = torch.cumsum(non_padding, dim=1) * non_padding
+        return positions + int(padding_idx)
+
+    def encode_position_preserving(self, input_ids, attention_mask, position_ids):
+        """Encode a token-masked counterfactual without moving later tokens.
+
+        jina-clip-v2's public get_text_features method derives its mask and its
+        XLM-R position IDs from input_ids. Calling the inner text transformer is
+        necessary when an internal span is replaced by padding: the span must be
+        excluded from attention while every later token retains its original
+        position ID.
+        """
+        parameter = next(self.model.parameters())
+        input_ids = input_ids.to(parameter.device)
+        attention_mask = attention_mask.to(parameter.device)
+        position_ids = position_ids.to(device=parameter.device, dtype=torch.long)
+        if position_ids.shape != input_ids.shape:
+            raise ValueError(
+                f"Jina position IDs have shape {tuple(position_ids.shape)}, expected {tuple(input_ids.shape)}."
+            )
+
+        text_encoder = getattr(self.model, "text_model", None)
+        transformer = getattr(text_encoder, "transformer", None)
+        pooler = getattr(text_encoder, "pooler", None)
+        projection = getattr(text_encoder, "proj", None)
+        text_projection = getattr(self.model, "text_projection", None)
+        if transformer is None or pooler is None or projection is None or text_projection is None:
+            raise RuntimeError(
+                "This jina-clip-v2 implementation does not expose the inner text transformer, "
+                "pooler, and projections needed for position-preserving prompt weighting."
+            )
+
+        self._reset_state_cache()
+        try:
+            output = transformer(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                return_dict=True,
+            )
+            pooled = text_projection(projection(pooler(output, attention_mask)))
+            return self._collect_state_cache(attention_mask, pooled)
+        finally:
+            self._reset_state_cache()
+
 def format_artist_tags(text):
     pattern = r"(^|,|\n)\s*(@[^,\.\n]+)"
     extracted_tags = []
@@ -243,100 +326,39 @@ def format_artist_tags(text):
     return prefix + (", " + clean_string if clean_string else "")
 
 
-def parse_weighted_text(text):
-    clean_parts = []
-    char_weights = []
-
-    for segment, weight in prompt_parser.parse_prompt_attention(text):
-        if segment == "BREAK" and weight == -1:
-            segment = "\n"
-            weight = 1.0
-        clean_parts.append(segment)
-        char_weights.extend([float(weight)] * len(segment))
-
-    return "".join(clean_parts), char_weights
-
-
-def get_token_data(tokenizer, text, char_weights, device, padding_mode, max_length):
-    inputs = tokenizer(
-        text,
-        return_tensors="pt",
-        padding=False,
-        truncation=True,
-        max_length=max_length,
-        return_offsets_mapping=True,
-    )
-
-    input_ids = inputs.input_ids[0].to(device)
-    attention_mask = inputs.attention_mask[0].to(device)
-    offset_mapping = inputs.offset_mapping[0]
-    seq_len = int(input_ids.shape[0])
-
-    token_weights = torch.ones(seq_len, dtype=torch.float32, device=device)
-    for token_index in range(seq_len):
-        start = int(offset_mapping[token_index][0].item())
-        end = int(offset_mapping[token_index][1].item())
-        if start == end:
-            continue
-        if start < len(char_weights) and end <= len(char_weights):
-            segment_weights = char_weights[start:end]
-            if segment_weights:
-                token_weights[token_index] = sum(segment_weights) / len(segment_weights)
-
-    info = f"Original Jina token length: {seq_len}"
-    target_len = seq_len
-    if padding_mode != "none":
-        if padding_mode == "Nearest-77":
-            target_len = int(math.ceil(seq_len / 77) * 77)
-            info += f", padded to nearest multiple of 77: {target_len}"
-        else:
-            target_len = int(padding_mode)
-            info += f", padded to {target_len}"
-
-    if target_len > seq_len:
-        pad_token_id = tokenizer.pad_token_id
-        if pad_token_id is None:
-            pad_token_id = tokenizer.eos_token_id or 0
-        pad_len = target_len - seq_len
-        input_ids = torch.cat(
-            [
-                input_ids,
-                torch.full((pad_len,), pad_token_id, dtype=input_ids.dtype, device=device),
-            ]
-        )
-        attention_mask = torch.cat(
-            [
-                attention_mask,
-                torch.zeros((pad_len,), dtype=attention_mask.dtype, device=device),
-            ]
-        )
-        token_weights = torch.cat(
-            [
-                token_weights,
-                torch.ones((pad_len,), dtype=token_weights.dtype, device=device),
-            ]
-        )
-
-    return input_ids.unsqueeze(0), attention_mask.unsqueeze(0), token_weights, info
+def file_signature(path):
+    stat = Path(path).stat()
+    return stat.st_size, stat.st_mtime_ns
 
 
 @dataclass(frozen=True)
 class JinaConfig:
     model_id: str
     adapter_path: str
-    adapter_version: str = "auto"
+    adapter_version: str = "v3"
     device_name: str = "auto"
     dtype_name: str = "auto"
-    max_length: int = 512
+    max_length: int = 1024
     padding_mode: str = "Nearest-77"
-    weighting_mode: str = "comfy"
-    adapter_seq_len: int = 539
-    attn_pooling: bool = True
-    use_positional: bool = True
+    weighting_mode: str = "Jina context-aware"
     format_tags: bool = True
     cross_attention_mask: bool = False
     local_files_only: bool = False
-    convert_legacy_mha: bool = False
+    prompt_normalization: str = "training-compatible edges"
+    conditioning_mode: str = "Jina only"
+    artist_library_path: str = ""
+    artist_low_ram: bool = False
+    clip_weighting_mode: str = "A111"
+    auto_add_artists: bool = False
+    library_storage: str = "main file"
+    clip_source: str = ""
+    original_width: int = 0
+    original_height: int = 0
+    crop_left: int = -1
+    crop_top: int = -1
+    target_width: int = 0
+    target_height: int = 0
+    original_size_scale: float = 2.0
 
 
 class JinaConditioningManager:
@@ -345,12 +367,39 @@ class JinaConditioningManager:
         self.jina_key = None
         self.adapter = None
         self.adapter_key = None
+        self.library = None
+        self.library_key = None
+        self.clip = None
+        self.clip_key = None
+        self._encoders = {
+            "Jina only": JinaSDXLTextEncode(),
+            "Live CLIP spans": JinaSDXLHybridClipTextEncode(),
+            "Artist library": JinaSDXLArtistLibraryTextEncode(),
+            "Auto-add": JinaSDXLArtistLibraryAutoExtendTextEncode(),
+        }
+        self._cache = OrderedDict()
+        self._cache_bytes = 0
 
     def unload(self):
+        unload_model = getattr(memory_management, 'unload_model', None)
+        if callable(unload_model):
+            for model in (self.jina, self.adapter):
+                patcher = getattr(model, 'patcher', None)
+                if patcher is not None:
+                    unload_model(patcher)
+            if self.clip is not None and self.clip_key and self.clip_key[0] != 'native':
+                unload_model(self.clip.patcher)
         self.jina = None
         self.jina_key = None
         self.adapter = None
         self.adapter_key = None
+        self.library = self.library_key = None
+        self.clip = self.clip_key = None
+        self._cache.clear()
+        self._cache_bytes = 0
+        for encoder in self._encoders.values():
+            if hasattr(encoder, '_comma_context_cache'):
+                del encoder._comma_context_cache
         gc.collect()
         memory_management.soft_empty_cache()
 
@@ -366,129 +415,138 @@ class JinaConditioningManager:
             memory_management.soft_empty_cache()
             self.jina = JinaStates(
                 model_id=model_id,
-                device=device,
+                device=memory_management.cpu,
                 dtype=dtype,
                 max_length=cfg.max_length,
                 local_files_only=cfg.local_files_only,
             )
+            from backend.patcher.base import ModelPatcher
+            self.jina.patcher = ModelPatcher(self.jina.model, load_device=device,
+                                            offload_device=memory_management.cpu)
             self.jina_key = key
-        else:
-            self.jina.to(device=device, dtype=dtype)
 
         return self.jina
 
     def _load_adapter(self, cfg):
         adapter_path = str(Path(os.path.expandvars(os.path.expanduser(cfg.adapter_path))))
         device = device_from_name(cfg.device_name)
-        key = (
-            adapter_path,
-            str(device),
-            str(cfg.adapter_version),
-            int(cfg.adapter_seq_len),
-            bool(cfg.attn_pooling),
-            bool(cfg.use_positional),
-            bool(cfg.convert_legacy_mha),
-        )
+        key = (adapter_path, file_signature(adapter_path), str(device), "v3")
 
         if self.adapter is not None and self.adapter_key == key:
-            self.adapter.to(device)
             return self.adapter
 
         logger.info("Loading Jina SDXL adapter from %s", adapter_path)
         checkpoint = load_file(adapter_path, device="cpu")
-        if cfg.convert_legacy_mha:
-            checkpoint = convert_state_dict_for_explicit_attention(checkpoint)
-        adapter, detected_version, missing, unexpected = build_adapter(
-            checkpoint,
-            requested_version=cfg.adapter_version,
-            v2_max_seq_len=cfg.adapter_seq_len,
-            v2_attn_pooling=cfg.attn_pooling,
-            v2_use_positional=cfg.use_positional,
-        )
-        if missing:
-            logger.warning("Jina V2 adapter missing %d keys; first few: %s", len(missing), list(missing)[:8])
-        if unexpected:
-            logger.warning("Jina V2 adapter ignored %d unexpected keys; first few: %s", len(unexpected), list(unexpected)[:8])
-        adapter.to(device)
+        adapter, detected_version, _, _ = build_adapter(checkpoint, requested_version="v3")
+        adapter.to(dtype=torch.float32)
         adapter.eval()
         adapter.requires_grad_(False)
         logger.info("Loaded Jina SDXL adapter architecture %s", detected_version.upper())
 
+        from backend.patcher.base import ModelPatcher
+        adapter.patcher = ModelPatcher(adapter, load_device=device, offload_device=memory_management.cpu)
         self.adapter = adapter
         self.adapter_key = key
         return self.adapter
 
+    def _load_library(self, cfg):
+        if cfg.conditioning_mode != "Artist library":
+            return None
+        # The library refreshes its own manifest, sidecars, and mapped base file.
+        key = (cfg.artist_library_path, cfg.artist_low_ram)
+        if self.library is None or self.library_key != key:
+            self.library = SDXLArtistConditioningLibrary(cfg.artist_library_path, low_ram=cfg.artist_low_ram)
+            self.library_key = key
+        self.library.refresh()
+        return self.library
+
+    def get_clip(self, engine, source=""):
+        if source:
+            source = os.path.expandvars(os.path.expanduser(source.strip().strip('"')))
+            key = (source, file_signature(source))
+        else:
+            native = from_engine(engine) if engine is not None else None
+            key = ("native", id(native.clip), str(native.patcher.patches_uuid)) if native else None
+        if key != self.clip_key:
+            self.clip = from_sdxl_checkpoint(source) if source else native
+            self.clip_key = key
+        return self.clip
+
     @torch.inference_mode()
-    def encode_text(self, text, cfg):
+    def encode_text(self, text, cfg, engine=None):
         if cfg.format_tags:
             text = format_artist_tags(text)
+        library = self._load_library(cfg)
+        needs_clip = cfg.conditioning_mode == "Live CLIP spans" or (
+            library is not None and (cfg.auto_add_artists or cfg.clip_weighting_mode == "ComfyUI"))
+        # Obtaining the facade is cheap for native CLIP and never loads it onto GPU.
+        # External CLIP is only materialized if the selected algorithm needs it.
+        clip = None
+        if needs_clip:
+            if cfg.clip_source:
+                probe = self._encoders["Auto-add" if cfg.auto_add_artists else "Artist library"]
+                need_source = cfg.conditioning_mode == "Live CLIP spans"
+                if library is not None:
+                    _, spans = probe._extract_artist_spans(text)
+                    references = probe._parse_artist_spans(spans)
+                    need_source = (cfg.auto_add_artists and (library.missing_names(n for n, _ in references if n is not None)
+                                   or any(n is None for n, _ in references))) or (
+                        cfg.clip_weighting_mode == "ComfyUI" and library.clip_comfy_baseline is None
+                        and any(w != 1 for n, w in references if n is not None))
+                if need_source:
+                    clip = self.get_clip(engine, cfg.clip_source)
+            else:
+                clip = self.get_clip(engine)
+        library_signature = None if library is None else (
+            file_signature(library.path), file_signature(library.manifest_path))
+        clip_signature = None if clip is None else (id(clip.clip), str(clip.patcher.patches_uuid))
+        key = (text, cfg, file_signature(cfg.adapter_path), library_signature, clip_signature)
+        cached = self._cache.get(key)
+        if cached is not None:
+            self._cache.move_to_end(key)
+            runtime_audit.conditioning(text, cached, True)
+            return cached
 
         jina = self._load_jina(cfg)
         adapter = self._load_adapter(cfg)
-        device = jina.device
-
-        clean_text, char_weights = parse_weighted_text(text)
-        input_ids, attention_mask, token_weights, info = get_token_data(
-            jina.tokenizer,
-            clean_text,
-            char_weights,
-            device,
-            cfg.padding_mode,
-            cfg.max_length,
-        )
-
-        adapter_max = getattr(adapter, "max_seq_len", None)
-        if adapter_max is not None and input_ids.shape[1] > adapter_max:
-            raise ValueError(
-                f"Jina prompt has {input_ids.shape[1]} tokens but adapter max_seq_len is {adapter_max}. "
-                "Use a larger adapter sequence length or a shorter prompt."
-            )
-
-        output_dtype = torch.float32
-
-        def run(ids, mask):
-            final_state, selected, pooled = jina.run(ids, mask, output_dtype=output_dtype)
-            sequence_input = selected if adapter.adapter_version == "v3" else final_state
-            return adapter(sequence_input.to(torch.float32), pooled.to(torch.float32), mask.to(torch.float32))
-
-        prompt_embeds, pooled = run(input_ids, attention_mask)
-
-        if cfg.weighting_mode == "A1111":
-            prompt_embeds = prompt_embeds * token_weights.unsqueeze(0).unsqueeze(-1).to(prompt_embeds.device)
-        elif cfg.weighting_mode == "comfy" and char_weights:
-            empty_inputs = jina.tokenizer("", return_tensors="pt")
-            empty_ids = empty_inputs.input_ids.to(device)
-            empty_mask = empty_inputs.attention_mask.to(device)
-            seq_len = input_ids.shape[1]
-            pad_len = seq_len - empty_ids.shape[1]
-            if pad_len > 0:
-                pad_token_id = jina.tokenizer.pad_token_id or jina.tokenizer.eos_token_id or 0
-                empty_ids = torch.cat(
-                    [
-                        empty_ids,
-                        torch.full((1, pad_len), pad_token_id, dtype=empty_ids.dtype, device=device),
-                    ],
-                    dim=1,
-                )
-                empty_mask = torch.cat(
-                    [
-                        empty_mask,
-                        torch.zeros((1, pad_len), dtype=empty_mask.dtype, device=device),
-                    ],
-                    dim=1,
-                )
-            elif pad_len < 0:
-                empty_ids = empty_ids[:, :seq_len]
-                empty_mask = empty_mask[:, :seq_len]
-
-            empty_embeds, _ = run(empty_ids, empty_mask)
-            weights = token_weights.unsqueeze(0).unsqueeze(-1).to(prompt_embeds.device)
-            prompt_embeds = empty_embeds + (prompt_embeds - empty_embeds) * weights
-
-        prompt_embeds = prompt_embeds.cpu().contiguous()
-        pooled = pooled.cpu().contiguous()
-        attention_mask = attention_mask.cpu().contiguous()
-        return prompt_embeds, pooled, attention_mask, info
+        handle = SimpleNamespace(model=adapter, version=adapter.adapter_version, patcher=adapter.patcher)
+        kwargs = dict(jina_model=jina, jina_adapter=handle, text=text,
+                      padding_mode=cfg.padding_mode, cross_attention_mask=cfg.cross_attention_mask,
+                      prompt_normalization=cfg.prompt_normalization, weighting_mode=cfg.weighting_mode)
+        if cfg.conditioning_mode == "Artist library":
+            if cfg.clip_weighting_mode not in {"A111", "ComfyUI"}:
+                raise ValueError("Stored artist weighting supports A111 or ComfyUI. ComfyUI++ requires live CLIP spans.")
+            encoder = self._encoders["Auto-add" if cfg.auto_add_artists else "Artist library"]
+            kwargs.update(artist_library=library, clip_weighting_mode=cfg.clip_weighting_mode, clip=clip)
+            if cfg.auto_add_artists:
+                kwargs["library_storage"] = cfg.library_storage
+            conditioning, info = encoder.encode(**kwargs)
+        elif cfg.conditioning_mode == "Live CLIP spans":
+            if cfg.weighting_mode in {"Jina context-aware", "jina_context"}:
+                raise ValueError("Live CLIP spans uses [] for context-aware Jina weights; choose ComfyUI, A111 or ComfyUI++ for ().")
+            conditioning, info = self._encoders["Live CLIP spans"].encode(
+                clip=clip, clip_weighting_mode=cfg.clip_weighting_mode, **kwargs)
+        elif cfg.conditioning_mode == "Jina only":
+            conditioning, info = self._encoders["Jina only"]._encode(**kwargs)
+        else:
+            raise ValueError(f"Unknown conditioning mode: {cfg.conditioning_mode!r}")
+        context, metadata = conditioning[0]
+        mask = context[..., -1] if cfg.cross_attention_mask else context.new_ones(context.shape[:2])
+        prompt = context[..., :-1] if cfg.cross_attention_mask else context
+        result = (prompt.contiguous(), metadata["pooled_output"].contiguous(), mask.contiguous(), info)
+        # Auto-add may have published a new manifest during this call.
+        if library is not None:
+            key = (text, cfg, file_signature(cfg.adapter_path),
+                   (file_signature(library.path), file_signature(library.manifest_path)), clip_signature)
+        size = sum(t.numel() * t.element_size() for t in result[:3])
+        if size <= 32 * 1024 * 1024:
+            self._cache[key] = result
+            self._cache_bytes += size
+            while len(self._cache) > 128 or self._cache_bytes > 32 * 1024 * 1024:
+                _, old = self._cache.popitem(last=False)
+                self._cache_bytes -= sum(t.numel() * t.element_size() for t in old[:3])
+        runtime_audit.conditioning(text, result, False)
+        return result
 
     @torch.inference_mode()
     def get_conditioning(self, engine, prompts, cfg):
@@ -498,7 +556,7 @@ class JinaConditioningManager:
         infos = []
 
         for text in prompts:
-            prompt_embeds, pooled, attention_mask, info = self.encode_text(str(text), cfg)
+            prompt_embeds, pooled, attention_mask, info = self.encode_text(str(text), cfg, engine=engine)
             prompt_embeds_list.append(prompt_embeds[0])
             pooled_list.append(pooled[0])
             masks.append(attention_mask[0])
@@ -519,10 +577,16 @@ class JinaConditioningManager:
 
         width = getattr(prompts, "width", 1024) or 1024
         height = getattr(prompts, "height", 1024) or 1024
-        crop_w = opts.sdxl_crop_left
-        crop_h = opts.sdxl_crop_top
-        target_width = width
-        target_height = height
+        target_width = cfg.target_width or width
+        target_height = cfg.target_height or height
+        scale = float(cfg.original_size_scale)
+        if not math.isfinite(scale) or scale <= 0:
+            raise ValueError('Original size multiplier must be a finite number greater than zero.')
+        width = cfg.original_width or max(1, round(target_width * scale))
+        height = cfg.original_height or max(1, round(target_height * scale))
+        crop_w = opts.sdxl_crop_left if cfg.crop_left < 0 else cfg.crop_left
+        crop_h = opts.sdxl_crop_top if cfg.crop_top < 0 else cfg.crop_top
+        runtime_audit.micro_conditioning([height, width, crop_h, crop_w, target_height, target_width])
 
         out = [
             engine.embedder(torch.Tensor([height])),
@@ -546,9 +610,9 @@ class JinaConditioningManager:
             vector=torch.cat([pooled, flat], dim=1),
         )
 
-        detected_version = getattr(self.adapter, "adapter_version", "v2").upper()
+        detected_version = getattr(self.adapter, "adapter_version", "v3").upper()
         engine.extra_generation_params["Jina CLIP v2"] = "enabled"
-        engine.extra_generation_params["Jina adapter"] = os.path.basename(cfg.adapter_path)
+        engine.extra_generation_params["Jina adapter"] = metadata_name(cfg.adapter_path, 'adapter')
         engine.extra_generation_params["Jina adapter version"] = detected_version
         engine.extra_generation_params["Jina tokens"] = "; ".join(infos[:2])
         return cond

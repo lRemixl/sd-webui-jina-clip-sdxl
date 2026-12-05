@@ -4,19 +4,6 @@ import torch.nn.functional as F
 from typing import Mapping, Sequence
 
 
-class AttentionPooler(nn.Module):
-    def __init__(self, dim, num_heads=8):
-        super().__init__()
-        self.query = nn.Parameter(torch.randn(1, 1, dim))
-        self.attn = nn.MultiheadAttention(dim, num_heads, batch_first=True)
-        self.norm = nn.LayerNorm(dim)
-
-    def forward(self, x, mask=None):
-        batch_size = x.shape[0]
-        q = self.query.expand(batch_size, -1, -1)
-        key_padding_mask = ~mask.bool() if mask is not None else None
-        attn_out, _ = self.attn(q, x, x, key_padding_mask=key_padding_mask)
-        return self.norm(attn_out.squeeze(1))
 
 
 class ExplicitMultiheadAttention(nn.Module):
@@ -82,82 +69,6 @@ class TransformerBlock(nn.Module):
         return x + self.mlp(self.norm2(x))
 
 
-class JinaToSDXLAdapterV2(nn.Module):
-    adapter_version = "v2"
-
-    def __init__(
-        self,
-        llm_dim=1024,
-        sdxl_seq_dim=2048,
-        sdxl_pooled_dim=1280,
-        n_attention_blocks=4,
-        num_heads=16,
-        dropout=0,
-        max_seq_len=539,
-        attn_pooling=True,
-        use_positional=True,
-    ):
-        super().__init__()
-        self.attn_pooling = attn_pooling
-        self.use_positional = use_positional
-
-        self.seq_projection = nn.Sequential(
-            nn.Linear(llm_dim, sdxl_seq_dim),
-            nn.LayerNorm(sdxl_seq_dim),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(sdxl_seq_dim, sdxl_seq_dim),
-        )
-        if self.use_positional:
-            self.positional_embedding = nn.Embedding(max_seq_len, sdxl_seq_dim)
-
-        self.attention_blocks = nn.ModuleList(
-            [
-                TransformerBlock(sdxl_seq_dim, num_heads=num_heads, mlp_ratio=4.0, dropout=dropout)
-                for _ in range(n_attention_blocks)
-            ]
-        )
-
-        if self.attn_pooling:
-            self.attention_pooler = AttentionPooler(sdxl_seq_dim)
-            self.pooled_projection = nn.Linear(sdxl_seq_dim, sdxl_pooled_dim)
-        else:
-            self.pooled_projection = nn.Sequential(
-                nn.Linear(llm_dim, llm_dim),
-                nn.LayerNorm(llm_dim),
-                nn.GELU(),
-                nn.Dropout(dropout),
-                nn.Linear(llm_dim, sdxl_pooled_dim),
-            )
-
-    @property
-    def max_seq_len(self):
-        if not self.use_positional:
-            return None
-        return int(self.positional_embedding.weight.shape[0])
-
-    def forward(self, jina_hidden_states, jina_mean_pooled_state, attention_mask=None):
-        hidden_states = self.seq_projection(jina_hidden_states)
-        if self.use_positional:
-            seq_len = hidden_states.size(1)
-            if seq_len > self.positional_embedding.weight.shape[0]:
-                raise ValueError(
-                    f"Jina adapter positional embedding supports {self.positional_embedding.weight.shape[0]} tokens, "
-                    f"but got {seq_len}."
-                )
-            positions = torch.arange(seq_len, device=hidden_states.device)
-            hidden_states = hidden_states + self.positional_embedding(positions).unsqueeze(0)
-
-        for block in self.attention_blocks:
-            hidden_states = block(hidden_states, attention_mask)
-
-        if self.attn_pooling:
-            pooled_features = self.attention_pooler(hidden_states, attention_mask)
-            pooled_output = self.pooled_projection(pooled_features)
-        else:
-            pooled_output = self.pooled_projection(jina_mean_pooled_state)
-
-        return hidden_states, pooled_output
 
 
 class LayerwiseAttentionFusion(nn.Module):
@@ -310,24 +221,6 @@ class JinaToSDXLAdapterV3(nn.Module):
         return hidden_states, self.mean_pooled_projection(jina_mean_pooled_state)
 
 
-def convert_state_dict_for_explicit_attention(old_state_dict):
-    new_state_dict = {}
-    for key, value in old_state_dict.items():
-        if "in_proj_weight" in key:
-            q_w, k_w, v_w = value.chunk(3, dim=0)
-            base_key = key.replace("in_proj_weight", "")
-            new_state_dict[base_key + "q_proj.weight"] = q_w
-            new_state_dict[base_key + "k_proj.weight"] = k_w
-            new_state_dict[base_key + "v_proj.weight"] = v_w
-        elif "in_proj_bias" in key:
-            q_b, k_b, v_b = value.chunk(3, dim=0)
-            base_key = key.replace("in_proj_bias", "")
-            new_state_dict[base_key + "q_proj.bias"] = q_b
-            new_state_dict[base_key + "k_proj.bias"] = k_b
-            new_state_dict[base_key + "v_proj.bias"] = v_b
-        else:
-            new_state_dict[key] = value
-    return new_state_dict
 
 
 def detect_adapter_version(state_dict: Mapping[str, torch.Tensor]):
@@ -335,11 +228,11 @@ def detect_adapter_version(state_dict: Mapping[str, torch.Tensor]):
         key.startswith("mean_pooled_projection.") for key in state_dict
     ):
         return "v3"
-    if any(key.startswith("seq_projection.") for key in state_dict) and any(
-        key.startswith("attention_blocks.") for key in state_dict
-    ):
-        return "v2"
-    raise ValueError("The checkpoint is not a recognized Jina-to-SDXL V2 or redesigned-V3 adapter.")
+    raise ValueError(
+        "Only redesigned Jina V3 adapters are supported. The selected checkpoint has no "
+        "V3 layer_fusion/mean_pooled_projection tensors. Select a trained V3 adapter; "
+        "renaming a V2 checkpoint does not convert it."
+    )
 
 
 def missing_or_mismatched_keys(module: nn.Module, state_dict: Mapping[str, torch.Tensor]):
@@ -351,41 +244,20 @@ def missing_or_mismatched_keys(module: nn.Module, state_dict: Mapping[str, torch
     return missing
 
 
-def build_adapter(
-    state_dict,
-    requested_version="auto",
-    v2_max_seq_len=539,
-    v2_attn_pooling=True,
-    v2_use_positional=True,
-):
-    """Build an adapter, requiring a complete redesigned V3 checkpoint."""
-    detected_version = detect_adapter_version(state_dict)
-    requested_version = (requested_version or "auto").lower()
-    if requested_version not in ("auto", "v2", "v3"):
-        raise ValueError(f"Unknown Jina adapter version selection: {requested_version}")
-    if requested_version != "auto" and requested_version != detected_version:
-        raise ValueError(
-            f"Adapter was selected as {requested_version.upper()}, but its checkpoint is {detected_version.upper()}."
-        )
-
-    if detected_version == "v3":
-        adapter = JinaToSDXLAdapterV3()
-        missing = missing_or_mismatched_keys(adapter, state_dict)
-        unexpected = sorted(set(state_dict) - set(adapter.state_dict()))
-        if missing or unexpected:
-            details = []
-            if missing:
-                details.append("missing/incompatible: " + ", ".join(missing[:8]))
-            if unexpected:
-                details.append("unexpected: " + ", ".join(unexpected[:8]))
-            raise ValueError("The selected checkpoint is not a complete Jina V3 adapter (" + "; ".join(details) + ")")
-        adapter.load_state_dict(state_dict, strict=True)
-        return adapter, detected_version, [], []
-
-    adapter = JinaToSDXLAdapterV2(
-        max_seq_len=int(v2_max_seq_len),
-        attn_pooling=bool(v2_attn_pooling),
-        use_positional=bool(v2_use_positional),
-    )
-    incompatible = adapter.load_state_dict(state_dict, strict=False)
-    return adapter, detected_version, list(incompatible.missing_keys), list(incompatible.unexpected_keys)
+def build_adapter(state_dict, requested_version="v3"):
+    """Load only a complete, shape-compatible redesigned V3 adapter."""
+    if (requested_version or "v3").lower() not in ("auto", "v3"):
+        raise ValueError("Only redesigned Jina V3 adapters are supported.")
+    detect_adapter_version(state_dict)
+    adapter = JinaToSDXLAdapterV3()
+    missing = missing_or_mismatched_keys(adapter, state_dict)
+    unexpected = sorted(set(state_dict) - set(adapter.state_dict()))
+    if missing or unexpected:
+        details = []
+        if missing:
+            details.append("missing/incompatible: " + ", ".join(missing[:8]))
+        if unexpected:
+            details.append("unexpected: " + ", ".join(unexpected[:8]))
+        raise ValueError("The selected checkpoint is not a complete Jina V3 adapter (" + "; ".join(details) + ")")
+    adapter.load_state_dict(state_dict, strict=True)
+    return adapter, "v3", [], []

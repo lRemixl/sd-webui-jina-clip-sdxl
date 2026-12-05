@@ -1,16 +1,26 @@
 import math
-import types
 
 import torch
 
 
-_patch_state = {
+_patch_state = globals().get('_patch_state', {
     "installed": False,
     "orig_compile_conditions": None,
     "orig_sampling_compile_conditions": None,
     "orig_cross_attention_forward": None,
     "orig_basic_transformer_forward": None,
-}
+})
+
+
+def _run_masked_attention(attn, x, context, value, mask):
+    # Some Sage CUDA dispatchers silently discard attn_mask and return NaNs for
+    # short K/V sequences. Native SDPA supports compact masks and short context.
+    from backend import attention
+    from . import runtime_audit
+    runtime_audit.note_attention_backend('PyTorch SDPA')
+    q, k = attn.to_q(x), attn.to_k(context)
+    v = attn.to_v(context if value is None else value)
+    return attn.to_out(attention.attention_pytorch(q, k, v, attn.heads, mask=mask))
 
 
 def _repeat_to_batch_size(tensor, batch_size):
@@ -32,13 +42,25 @@ def _mask_to_additive(mask, x, context):
     if mask.shape[-1] != context.shape[1]:
         return None
 
-    batch_size, query_len = x.shape[:2]
+    batch_size = x.shape[0]
     if mask.shape[0] != batch_size and mask.shape[0] > 0:
         mask = mask.repeat(math.ceil(batch_size / mask.shape[0]), 1)[:batch_size]
 
     mask = mask.to(device=x.device, dtype=x.dtype)
-    additive = (1.0 - mask) * -10000.0
-    return additive.view(mask.shape[0], 1, 1, mask.shape[1]).expand(mask.shape[0], 1, query_len, mask.shape[1])
+    additive = torch.zeros_like(mask).masked_fill_(mask <= 0, float('-inf'))
+    return additive.view(mask.shape[0], 1, 1, mask.shape[1])
+
+
+def _combine_masks(first, second):
+    if first is None:
+        return second
+    if second is None:
+        return first
+    if first.dtype == torch.bool:
+        first = torch.zeros_like(first, dtype=second.dtype).masked_fill_(~first, float('-inf'))
+    if second.dtype == torch.bool:
+        second = torch.zeros_like(second, dtype=first.dtype).masked_fill_(~second, float('-inf'))
+    return first + second
 
 
 def _split_context_mask(x, context, attn):
@@ -101,21 +123,50 @@ class ConditionJinaMask:
         return torch.cat(out)
 
 
+class ConditionJinaCrossAttn(ConditionJinaMask):
+    """Pad Jina CFG rows with masked zeros, rather than repeating context."""
+
+    def _copy_with(self, cond):
+        return ConditionJinaCrossAttn(cond)
+
+    def can_concat(self, other):
+        return (isinstance(other, ConditionJinaCrossAttn)
+                and self.cond.ndim == other.cond.ndim == 3
+                and self.cond.shape[0] == other.cond.shape[0]
+                and self.cond.shape[-1] == other.cond.shape[-1] == 2049)
+
+    def concat(self, others):
+        contexts = []
+        for item in [self] + list(others):
+            cond = item.cond
+            occupied = (cond[..., -1] > 0).any(dim=0).nonzero(as_tuple=False)
+            length = int(occupied[-1, 0]) + 1 if occupied.numel() else 1
+            contexts.append(cond[:, :length])
+        target = max(c.shape[1] for c in contexts)
+        return torch.cat([torch.nn.functional.pad(c, (0, 0, 0, target - c.shape[1])) for c in contexts])
+
+
 def install_global_patches():
-    if _patch_state["installed"]:
+    if _patch_state["installed"] and _patch_state.get('revision') == 2:
         return
 
     from backend.nn import unet as unet_module
     from backend.sampling import condition as condition_module
     from backend.sampling import sampling_function as sampling_module
 
-    orig_compile_conditions = condition_module.compile_conditions
-    orig_sampling_compile_conditions = sampling_module.compile_conditions
-    orig_cross_attention_forward = unet_module.CrossAttention.forward
-    orig_basic_transformer_forward = unet_module.BasicTransformerBlock.forward
+    orig_compile_conditions = _patch_state['orig_compile_conditions'] or condition_module.compile_conditions
+    orig_sampling_compile_conditions = _patch_state['orig_sampling_compile_conditions'] or sampling_module.compile_conditions
+    orig_cross_attention_forward = _patch_state['orig_cross_attention_forward'] or unet_module.CrossAttention.forward
+    orig_basic_transformer_forward = _patch_state['orig_basic_transformer_forward'] or unet_module.BasicTransformerBlock.forward
 
     def compile_conditions_with_jina_mask(cond):
         result = orig_compile_conditions(cond)
+        if result is None:
+            return None
+        for entry in result:
+            cross = entry['model_conds'].get('c_crossattn')
+            if cross is not None and cross.cond.ndim == 3 and cross.cond.shape[-1] == 2049:
+                entry['model_conds']['c_crossattn'] = ConditionJinaCrossAttn(cross.cond)
         if isinstance(cond, dict) and "jina_attention_mask" in cond:
             for entry in result:
                 entry["model_conds"]["jina_attention_mask"] = ConditionJinaMask(cond["jina_attention_mask"])
@@ -126,32 +177,30 @@ def install_global_patches():
         if context is not None and value is not None and value.shape[-1] == context.shape[-1] + 1:
             value = value[..., :-1]
         if inline_additive is not None:
-            mask = inline_additive if mask is None else mask + inline_additive
+            mask = _combine_masks(mask, inline_additive)
 
         jina_mask = None
         if isinstance(transformer_options, dict):
             jina_mask = transformer_options.get("jina_cross_attention_mask", None)
         additive = _mask_to_additive(jina_mask, x, context)
         if additive is not None:
-            mask = additive if mask is None else mask + additive
+            mask = _combine_masks(mask, additive)
+        is_jina = inline_additive is not None or (
+            isinstance(transformer_options, dict) and transformer_options.get('jina_conditioning', False))
+        is_sage = getattr(unet_module.attention_function, '__name__', '') == 'attention_sage'
+        if context is not None and is_jina and (mask is not None or (is_sage and context.shape[1] < 64)):
+            return _run_masked_attention(self, x, context, value, mask)
         return orig_cross_attention_forward(self, x, context=context, value=value, mask=mask, transformer_options=transformer_options)
 
     def basic_transformer_forward_with_jina_mask(self, x, context=None, transformer_options={}):
-        context, additive = _split_context_mask(x, context, getattr(self, "attn2", None))
-        if additive is None:
-            return orig_basic_transformer_forward(self, x, context=context, transformer_options=transformer_options)
-
-        original_attn2_forward = self.attn2.forward
-
-        def wrapped_attn2_forward(*args, **kwargs):
-            args, kwargs = _merge_attention_mask(args, kwargs, additive)
-            return original_attn2_forward(*args, **kwargs)
-
-        self.attn2.forward = wrapped_attn2_forward
-        try:
-            return orig_basic_transformer_forward(self, x, context=context, transformer_options=transformer_options)
-        finally:
-            self.attn2.forward = original_attn2_forward
+        attn = getattr(self, 'attn2', None)
+        expected = getattr(getattr(attn, 'to_k', None), 'in_features', None)
+        if context is not None and expected is not None and context.shape[-1] == expected + 1:
+            transformer_options = dict(transformer_options)
+            transformer_options['jina_conditioning'] = True
+            transformer_options['jina_cross_attention_mask'] = context[..., -1]
+            context = context[..., :-1]
+        return orig_basic_transformer_forward(self, x, context=context, transformer_options=transformer_options)
 
     condition_module.compile_conditions = compile_conditions_with_jina_mask
     sampling_module.compile_conditions = compile_conditions_with_jina_mask
@@ -160,6 +209,7 @@ def install_global_patches():
 
     _patch_state.update(
         installed=True,
+        revision=2,
         orig_compile_conditions=orig_compile_conditions,
         orig_sampling_compile_conditions=orig_sampling_compile_conditions,
         orig_cross_attention_forward=orig_cross_attention_forward,
@@ -182,6 +232,15 @@ def install_unet_mask_wrapper(unet):
     def wrapper(apply_model, params):
         c = params.get("c", {})
         mask = c.get("jina_attention_mask", None) if isinstance(c, dict) else None
+        context = c.get('c_crossattn') if isinstance(c, dict) else None
+        if isinstance(context, torch.Tensor) and context.ndim == 3 and context.shape[-1] == 2049:
+            c = c.copy()
+            valid = context[..., -1] > 0
+            occupied = valid.any(dim=0).nonzero(as_tuple=False)
+            length = int(occupied[-1, 0]) + 1 if occupied.numel() else 1
+            c['c_crossattn'] = context[:, :length, :-1]
+            mask = None if bool(valid[:, :length].all()) else valid[:, :length]
+            params = dict(params, c=c)
         if mask is not None:
             c = c.copy()
             c.pop("jina_attention_mask", None)
@@ -203,6 +262,11 @@ def install_unet_mask_wrapper(unet):
 
 
 def patch_model_conditioning(engine, cfg, manager):
+    from .prompt_syntax import install_prompt_patches, set_active_config
+    install_prompt_patches()
+    set_active_config(cfg)
+    for objects in (engine.forge_objects, engine.forge_objects_after_applying_lora):
+        objects.unet.model_options.setdefault('transformer_options', {})['jina_conditioning'] = True
     if getattr(engine, "_jina_original_get_learned_conditioning", None) is None:
         engine._jina_original_get_learned_conditioning = engine.get_learned_conditioning
 
@@ -212,8 +276,33 @@ def patch_model_conditioning(engine, cfg, manager):
     engine.get_learned_conditioning = patched_get_learned_conditioning
 
 
+def patch_model_conditioning_error(engine, error):
+    """Forge swallows script-hook errors; surface the cause at conditioning time."""
+    if engine is None or not callable(getattr(engine, 'get_learned_conditioning', None)):
+        return
+    if getattr(engine, '_jina_original_get_learned_conditioning', None) is None:
+        engine._jina_original_get_learned_conditioning = engine.get_learned_conditioning
+
+    def failed_conditioning(prompts):
+        raise RuntimeError(f'Jina conditioning setup failed: {error}') from error
+
+    engine.get_learned_conditioning = failed_conditioning
+
+
 def restore_model_conditioning(engine):
+    from .prompt_syntax import set_active_config
+    set_active_config(None)
+    if engine is not None:
+        for name in ('forge_objects', 'forge_objects_after_applying_lora'):
+            objects = getattr(engine, name, None)
+            unet = getattr(objects, 'unet', None)
+            if unet is not None:
+                unet.model_options.get('transformer_options', {}).pop('jina_conditioning', None)
     original = getattr(engine, "_jina_original_get_learned_conditioning", None)
     if original is not None:
         engine.get_learned_conditioning = original
         engine._jina_original_get_learned_conditioning = None
+        params = getattr(engine, 'extra_generation_params', {})
+        for key in list(params):
+            if key.startswith('Jina '):
+                params.pop(key, None)

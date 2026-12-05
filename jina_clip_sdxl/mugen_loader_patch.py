@@ -37,7 +37,7 @@ def install_mugen_loader_patch():
             ):
                 logger.warning(
                     "Skipping missing %s for Jina-only Mugen checkpoint. "
-                    "Enable the Jina CLIP v2 SDXL Adapter (V2/V3) extension for prompt conditioning.",
+                    "Enable the Jina CLIP v2 SDXL Adapter (V3) extension for prompt conditioning.",
                     component_name,
                 )
                 return None
@@ -57,11 +57,10 @@ def install_mugen_loader_patch():
     original_get_learned_conditioning = Mugen.get_learned_conditioning
 
     def jina_only_init(self, estimated_config, huggingface_components):
-        if "text_encoder" in huggingface_components and "text_encoder_2" in huggingface_components:
+        if all(huggingface_components.get(k) is not None for k in ("text_encoder", "text_encoder_2")):
             return original_init(self, estimated_config, huggingface_components)
 
         from backend.diffusion_engine.base import ForgeDiffusionEngine, ForgeObjects
-        from backend.modules.k_prediction import PredictionDiscreteFlow
         from backend.nn.unet import Timestep
         from backend.patcher.clip import CLIP
         from backend.patcher.unet import UnetPatcher
@@ -74,7 +73,7 @@ def install_mugen_loader_patch():
 
         clip = CLIP(model_dict={}, tokenizer_dict={})
         vae = VAE(model=huggingface_components["vae"], is_mugen=True)
-        k_predictor = PredictionDiscreteFlow(estimated_config)
+        k_predictor = self._get_predictor()
         unet = UnetPatcher.from_model(
             model=huggingface_components["unet"],
             diffusers_scheduler=None,
@@ -111,7 +110,7 @@ def install_mugen_loader_patch():
         if getattr(self, "text_processing_engine_l", None) is None:
             raise RuntimeError(
                 "This Mugen checkpoint does not include SDXL CLIP weights. "
-                "Enable the 'Jina CLIP v2 SDXL Adapter (V2/V3)' extension panel and provide the Jina model + adapter paths."
+                "Enable the 'Jina CLIP v2 SDXL Adapter (V3)' extension panel and provide the Jina model + adapter paths."
             )
         return original_get_learned_conditioning(self, prompt)
 
