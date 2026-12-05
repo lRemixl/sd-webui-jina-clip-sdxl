@@ -1,10 +1,11 @@
-# Jina CLIP v2 + adapter for Forge Classic / Mugen
+# Jina CLIP v2 SDXL Adapter V2/V3 for Forge Neo
+## Fully vibecoded
 
 Replaces SDXL CLIP-L/G conditioning with Jina CLIP v2 + adapter.
 The conditioning and artist-library code is ported from the ComfyUI custom node code.
 
 - [jina-clip-v2](https://huggingface.co/jinaai/jina-clip-v2)
-- [MugenJina (UNet+adapter)](https://huggingface.co/TheRemixer/Mugen-Jina-V2.0)
+- [Adapter+UNet](https://huggingface.co/TheRemixer/Mugen-Jina-V2.0)
 
 ## Installation
 
